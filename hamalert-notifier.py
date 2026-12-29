@@ -1,210 +1,159 @@
 #!/usr/bin/env python3
+"""Receive HamAlert spots and post them to Slack.
+
+HamAlert's "URL notification" destination POSTs one JSON object per spot. It
+signs nothing, so a request must pass three checks:
+  1. It comes from an address in ALLOWED_IPS. HamAlert's author listed these:
+     https://forum.hamalert.org/t/url-notifications-trigger-stopped-working/2425
+  2. Its path is the secret one. The address check alone would let any other
+     HamAlert user point their own alerts at this server.
+  3. It has the fields and shapes of a spot.
+
+systemd supplies both secrets as credentials (see hamalert.service).
+"""
+import hmac
 import http.server
-import socketserver
+import ipaddress
 import json
-import os # Import os for environment variable check
-import requests # Import the requests library for making HTTP requests
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
 
-# Define the port the server will listen on.
-# You can change this to any available port.
-PORT = 8000
+PORT = int(os.environ.get("PORT", "8000"))
+MAX_BODY = 16 * 1024  # a spot is about 1 KB
+ALLOWED_IPS = {
+    ipaddress.ip_address(a)
+    for a in os.environ.get("ALLOWED_IPS", "65.108.148.220 127.0.0.1").split()
+}
+CALLSIGN = re.compile(r"[A-Z0-9][A-Z0-9/-]{2,19}")
+FREQUENCY = re.compile(r"\d{1,7}(\.\d{1,6})?")
 
-# --- Slack Webhook Configuration ---
-# IMPORTANT: Replace this with your actual Slack incoming webhook URL.
-SLACK_WEBHOOK_URL = "YOUR_SLACK_WEBHOOK_URL_HERE" 
 
-# --- Output Configuration ---
-# Set to True to include the "Raw Spot Text" field in Slack messages, False to exclude it.
-INCLUDE_RAW_SPOT_TEXT = False 
+def credential(name):
+    with open(os.path.join(os.environ["CREDENTIALS_DIRECTORY"], name)) as f:
+        return f.read().strip()
 
-class JSONHandler(http.server.BaseHTTPRequestHandler):
-    """
-    A custom HTTP request handler that processes POST requests
-    containing JSON data, specifically for HamAlert, and sends to Slack.
-    """
 
-    def _set_headers(self, status_code=200, content_type='application/json'):
-        """
-        Sets the standard HTTP response headers.
-        :param status_code: The HTTP status code to send (e.g., 200 for OK, 400 for Bad Request).
-        :param content_type: The Content-Type header for the response.
-        """
-        self.send_response(status_code)
-        self.send_header('Content-type', content_type)
+def log(message):
+    print(message, flush=True)
+
+
+def text(spot, key, default="N/A", limit=200):
+    """One field as short, single-line Slack text. Escaping &, < and > stops a
+    spot comment from making a link or an @channel mention:
+    https://docs.slack.dev/messaging/formatting-message-text#escaping"""
+    value = spot.get(key)
+    if value is None or isinstance(value, (dict, list)) or str(value).strip() == "":
+        return default
+    value = " ".join(str(value).split())[:limit]
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def problem_with(spot):
+    """Why this is not a HamAlert spot, or None when it is one."""
+    if not isinstance(spot, dict):
+        return "not a JSON object"
+    if not CALLSIGN.fullmatch(str(spot.get("fullCallsign", "")).upper()):
+        return "no valid fullCallsign"
+    if not FREQUENCY.fullmatch(str(spot.get("frequency", ""))):
+        return "no valid frequency"
+    for key in ("mode", "spotter", "source"):
+        if not isinstance(spot.get(key), str):
+            return f"no {key}"
+    return None
+
+
+def slack_message(spot):
+    def field(title, value, short=True):
+        return {"title": title, "value": value, "short": short}
+
+    return {
+        "text": "New HamAlert Spot! :radio:",
+        "attachments": [{
+            "color": "#36a64f",
+            "fields": [
+                field("Callsign", text(spot, "fullCallsign")),
+                field("Frequency", f"{text(spot, 'frequency')} ({text(spot, 'band')})"),
+                field("Mode", text(spot, "mode")),
+                field("Time", text(spot, "time")),
+                field("Spotter", text(spot, "spotter")),
+                field("Source", text(spot, "source")),
+                field("Comment", text(spot, "comment", "No comment", 500), False),
+            ],
+            "footer": "HamAlert Integration",
+        }],
+    }
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 10  # seconds a client may stall
+    server_version = "hamalert"
+    sys_version = ""
+
+    def log_message(self, *args):
+        """The default log line would print the secret path."""
+
+    def reply(self, status, message):
+        body = (message + "\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
-    def do_GET(self):
-        """
-        Handles GET requests. For this example, we'll just return a simple message.
-        """
-        self._set_headers(status_code=200, content_type='text/html')
-        self.wfile.write(b"<html><body><h1>Python HTTP Server is running!</h1>")
-        self.wfile.write(b"<p>This server processes HamAlert JSON and sends it to Slack.</p>")
-        self.wfile.write(b"<p>Send a POST request with JSON to this server (e.g., to /).</p>")
-        self.wfile.write(b"</body></html>")
+    def refuse(self, status, reason):
+        log(f"Refused a request from {self.client_address[0]}: {reason}")
+        self.reply(status, "Refused")
 
     def do_POST(self):
-        """
-        Handles incoming POST requests.
-        It expects the request body to be JSON (from HamAlert) and sends it to Slack.
-        """
+        if not hmac.compare_digest(self.path.encode(), self.server.secret_path.encode()):
+            return self.refuse(404, "wrong web address")
+        length = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,9}", length):
+            return self.refuse(411, "no length given")
+        if int(length) > MAX_BODY:
+            return self.refuse(413, "message too large")
         try:
-            # Get the content length from the request headers
-            content_length = int(self.headers['Content-Length'])
-            
-            # Read the raw data from the request body
-            post_data = self.rfile.read(content_length)
-            
-            # Decode the bytes to a UTF-8 string
-            decoded_data = post_data.decode('utf-8')
-            
-            print(f"\n--- Received POST Request ---")
-            print(f"Path: {self.path}")
-            print(f"Headers:\n{self.headers}")
-            print(f"Raw Body:\n{decoded_data}")
+            spot = json.loads(self.rfile.read(int(length)))
+        except (ValueError, RecursionError):
+            return self.refuse(400, "not JSON")
+        problem = problem_with(spot)
+        if problem:
+            return self.refuse(400, problem)
 
-            # Attempt to parse the decoded string as JSON
-            hamalert_payload = json.loads(decoded_data)
-            
-            print("\nParsed HamAlert JSON Data:")
-            print(json.dumps(hamalert_payload, indent=4))
-            print("---------------------------\n")
+        request = urllib.request.Request(
+            self.server.webhook, json.dumps(slack_message(spot)).encode(),
+            {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=10):
+                pass
+        except urllib.error.HTTPError as e:
+            log(f"Slack refused a spot: HTTP {e.code}")
+            return self.reply(502, "Slack refused the message")
+        except OSError as e:
+            log(f"Could not reach Slack: {type(e).__name__}")
+            return self.reply(502, "Could not reach Slack")
+        log(f"Sent a spot of {text(spot, 'fullCallsign')} to Slack")
+        self.reply(200, "Sent")
 
-            # --- Process HamAlert data and send to Slack ---
-            if SLACK_WEBHOOK_URL == "YOUR_SLACK_WEBHOOK_URL_HERE":
-                print("Error: Slack Webhook URL not configured. Please update SLACK_WEBHOOK_URL.")
-                self._set_headers(status_code=500, content_type='text/plain')
-                self.wfile.write(b"Server error: Slack Webhook URL not configured.")
-                return
 
-            # Extract relevant information from HamAlert payload
-            full_callsign = hamalert_payload.get("fullCallsign", "N/A")
-            frequency = hamalert_payload.get("frequency", "N/A")
-            band = hamalert_payload.get("band", "N/A")
-            mode = hamalert_payload.get("mode", "N/A")
-            time = hamalert_payload.get("time", "N/A")
-            spotter = hamalert_payload.get("spotter", "N/A")
-            comment = hamalert_payload.get("comment", "No comment")
-            raw_text = hamalert_payload.get("rawText", "No raw text")
-            source = hamalert_payload.get("source", "N/A") # Extract the source
+class Server(http.server.ThreadingHTTPServer):
+    def verify_request(self, request, client_address):
+        """Drop other addresses before reading anything or starting a thread."""
+        if ipaddress.ip_address(client_address[0]) in ALLOWED_IPS:
+            return True
+        log(f"Refused a connection from {client_address[0]}: not a HamAlert address")
+        return False
 
-            # Prepare fields for Slack message
-            slack_fields = [
-                {
-                    "title": "Callsign",
-                    "value": full_callsign,
-                    "short": True
-                },
-                {
-                    "title": "Frequency",
-                    "value": f"{frequency} ({band})",
-                    "short": True
-                },
-                {
-                    "title": "Mode",
-                    "value": mode,
-                    "short": True
-                },
-                {
-                    "title": "Time",
-                    "value": time,
-                    "short": True
-                },
-                {
-                    "title": "Spotter",
-                    "value": spotter,
-                    "short": True
-                },
-                {
-                    "title": "Source",
-                    "value": source,
-                    "short": True
-                },
-                {
-                    "title": "Comment",
-                    "value": comment,
-                    "short": False
-                }
-            ]
+    def handle_error(self, request, client_address):
+        log(f"Request from {client_address[0]} failed: {sys.exc_info()[0].__name__}")
 
-            # Conditionally add raw_text based on INCLUDE_RAW_SPOT_TEXT and if it's not the default "No raw text"
-            if INCLUDE_RAW_SPOT_TEXT and raw_text != "No raw text":
-                slack_fields.append({
-                    "title": "Raw Spot Text",
-                    "value": raw_text,
-                    "short": False
-                })
-
-            # Construct Slack message payload
-            slack_message = {
-                "text": f"New HamAlert Spot! :radio:",
-                "attachments": [
-                    {
-                        "color": "#36a64f", # Green color for success
-                        "fields": slack_fields, # Use the prepared list of fields
-                        "footer": "HamAlert Integration"
-                    }
-                ]
-            }
-
-            # Send message to Slack
-            slack_response = requests.post(
-                SLACK_WEBHOOK_URL,
-                data=json.dumps(slack_message),
-                headers={'Content-Type': 'application/json'}
-            )
-
-            if slack_response.status_code == 200:
-                print("Successfully sent message to Slack.")
-                self._set_headers(status_code=200)
-                response_message = {"status": "success", "message": "HamAlert data received and sent to Slack."}
-                self.wfile.write(json.dumps(response_message).encode('utf-8'))
-            else:
-                print(f"Failed to send message to Slack. Status Code: {slack_response.status_code}, Response: {slack_response.text}")
-                self._set_headers(status_code=500, content_type='text/plain')
-                self.wfile.write(f"Failed to send message to Slack. Error: {slack_response.text}".encode('utf-8'))
-
-        except KeyError:
-            print("Error: 'Content-Length' header missing in POST request.")
-            self._set_headers(status_code=411, content_type='text/plain') # Length Required
-            self.wfile.write(b"Error: Content-Length header is required for POST requests.")
-        except json.JSONDecodeError as e:
-            print(f"Error: Invalid JSON format in POST request body: {e}")
-            self._set_headers(status_code=400, content_type='text/plain') # Bad Request
-            self.wfile.write(f"Error: Invalid JSON format. {e}".encode('utf-8'))
-        except requests.exceptions.RequestException as e:
-            print(f"Error sending request to Slack: {e}")
-            self._set_headers(status_code=500, content_type='text/plain')
-            self.wfile.write(f"Error connecting to Slack webhook: {e}".encode('utf-8'))
-        except Exception as e:
-            print(f"An unexpected error occurred: {e}")
-            self._set_headers(status_code=500, content_type='text/plain') # Internal Server Error
-            self.wfile.write(f"An internal server error occurred: {e}".encode('utf-8'))
-
-# Define the server class.
-class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """Handle requests in a separate thread."""
-    allow_reuse_address = True
-
-def run_server(server_class=ThreadedHTTPServer, handler_class=JSONHandler, port=PORT):
-    """
-    Starts the HTTP server on the specified port.
-    """
-    server_address = ('', port) # '' means listen on all available interfaces
-    httpd = server_class(server_address, handler_class)
-    print(f"Starting HTTP server on port {port}...")
-    print(f"Listening for POST requests with JSON data from HamAlert.")
-    print(f"To test, send a POST request to http://localhost:{port}/ with HamAlert JSON.")
-    print("Press Ctrl+C to stop the server.")
-    
-    try:
-        httpd.serve_forever() # Keep the server running indefinitely
-    except KeyboardInterrupt:
-        print("\nStopping HTTP server...")
-        httpd.server_close() # Close the server gracefully
 
 if __name__ == "__main__":
-    if os.getenv('PY_ENV') != 'test':
-        run_server()
-    else:
-        print("Running in test environment, server not started.")
+    server = Server(("0.0.0.0", PORT), Handler)
+    server.webhook = credential("slack-webhook")
+    server.secret_path = "/" + credential("path-secret")
+    log(f"Listening on port {PORT} for {', '.join(map(str, sorted(ALLOWED_IPS)))}")
+    server.serve_forever()

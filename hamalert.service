@@ -1,0 +1,43 @@
+[Unit]
+Description=HamAlert spots to Slack
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/hamalert/hamalert-notifier.py
+LoadCredential=slack-webhook:/etc/hamalert/slack-webhook
+LoadCredential=path-secret:/etc/hamalert/path-secret
+# HamAlert's sending address, and this server for the installer's test.
+Environment="ALLOWED_IPS=65.108.148.220 127.0.0.1"
+Restart=always
+RestartSec=5
+
+# A throwaway account with no rights, and limits on memory and threads.
+DynamicUser=yes
+MemoryMax=64M
+TasksMax=32
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
